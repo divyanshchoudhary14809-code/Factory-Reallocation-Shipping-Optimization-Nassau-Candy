@@ -1,216 +1,53 @@
-# Factory Reallocation & Shipping Optimization Recommendation System  
-## Nassau Candy Distributor
+# Factory Reallocation & Shipping Optimization — Nassau Candy
 
----
+## Project overview
 
-## 📌 Project Overview
+This Streamlit application provides exploratory operational analytics for the Nassau Candy sample dataset, a lead-time data-quality check, a cross-validated shipping lead-time model when the source dates are valid, and what-if comparisons across available shipping modes.
 
-This project develops a Factory Reallocation & Shipping Optimization Recommendation System for Nassau Candy Distributor. The system leverages predictive modeling and decision intelligence to optimize product-to-factory assignments, reduce shipping lead times, and improve operational profitability.
+## Important data-quality finding
 
-Nassau Candy currently assigns products to factories using static rules and legacy processes. These outdated methods result in:
+The current `data/nassau_dataset.csv` contains 10,194 rows. Parsing the source dates as `DD-MM-YYYY` produces lead times between **904 and 1,642 days** because the order dates are in 2024–2025 while the ship dates are in 2026–2030.
 
-- Suboptimal shipping distances  
-- Increased delivery lead times  
-- Higher operational costs  
-- Margin erosion due to logistics inefficiencies  
+Those values are not credible as ordinary shipment lead times. The application therefore does not load the older pickle files, train on these values, clip them, shift dates or make up replacements. It displays the data-quality issue and keeps the sales/profit analytics available. Lead-time forecasting is enabled only when at least 10 rows pass the configurable screening threshold (default: 90 days).
 
-This project transforms descriptive analytics into an intelligent, simulation-based decision system capable of recommending optimal factory reallocations at scale.
+**Correct the dates from the original shipment records before using lead-time predictions.** The 90-day filter is a transparent screening default, not a contractual service-level standard.
 
----
+## Dashboard features
 
-## 🎯 Problem Statement
+- Operational KPIs: order count, sales, gross profit and units.
+- Monthly order-volume and sales trends.
+- Sales by region and gross profit by division.
+- Lead-time data-quality diagnostics.
+- 5-fold cross-validation (grouped by Order ID where possible) with R², MAE and RMSE.
+- Comparison against a median-only baseline.
+- Feature-importance visualization.
+- What-if shipping-mode comparisons for a selected region and product division, when enough valid lead-time rows exist.
 
-Nassau Candy lacks:
+## Modeling approach
 
-- A predictive model for estimating shipping lead time  
-- A scenario simulation engine for factory reassignment  
-- A quantitative evaluation system for operational impact  
-- A scalable recommendation mechanism  
+The model uses `Ship Mode`, `Region` and `Division` as predictors. Categorical values are one-hot encoded so arbitrary integer label codes are not treated as ordered quantities. A Random Forest is used; feature scaling is not required for tree-based models.
 
-As a result, management cannot accurately determine:
+The app trains and caches the model from the current validated CSV data. It does not depend on the legacy `lead_time_model.pkl`, `label_encoders.pkl` or `feature_columns.pkl` files, avoiding misleading "model files not found" errors when a pickle is incompatible with the deployed library version.
 
-- Which products should be reassigned to alternative factories  
-- The expected lead time reduction  
-- The financial impact of reassignment  
-- The safest and most efficient configuration  
+Run training manually after correcting the CSV:
 
-This system addresses these gaps using predictive modeling and optimization logic.
+```bash
+pip install -r requirements.txt
+python model_training.py
+```
 
----
+Run the dashboard:
 
-## 📊 Dataset Description
-
-The dataset contains operational and financial attributes such as:
-
-- Order ID  
-- Order Date  
-- Ship Date  
-- Ship Mode  
-- Region  
-- Division  
-- Product Name  
-- Factory  
-- Sales  
-- Units  
-- Cost  
-- Gross Profit  
-
-Shipping Lead Time is calculated as:
-
-Lead Time = Ship Date − Order Date
-
-Dataset location:
-
-data/nassau_dataset.csv
-
----
-
-## 🧠 Methodology
-
-### 1️⃣ Data Preparation
-
-- Convert date columns to datetime format  
-- Compute shipping lead time  
-- Handle missing values  
-- Normalize numerical features  
-- Encode categorical variables (Region, Ship Mode, Division, Factory)  
-- Remove extreme outliers  
-- Create training-ready feature matrix  
-
----
-
-### 2️⃣ Predictive Modeling
-
-Objective: Predict shipping lead time based on:
-
-- Product  
-- Origin factory  
-- Destination region  
-- Ship mode  
-
-Models implemented:
-
-- Linear Regression (Baseline)  
-- Random Forest Regressor  
-- Gradient Boosting Regressor  
-
-Model evaluation metrics:
-
-- RMSE (Root Mean Squared Error)  
-- MAE (Mean Absolute Error)  
-- R² Score  
-
-The best-performing model is selected based on accuracy and interpretability.
-
----
-
-### 3️⃣ Scenario Simulation Engine
-
-For each product:
-
-- Simulate reassignment to alternate factories  
-- Predict new lead time  
-- Estimate operational improvement  
-- Measure profit sensitivity  
-- Rank factory options  
-
----
-
-### 4️⃣ Optimization Logic
-
-Factory reassignment recommendations are ranked using:
-
-- Lead Time Reduction (%)  
-- Risk Reduction  
-- Profit Stability  
-- Scenario Confidence Score  
-
-The system generates top-N recommended factory configurations.
-
----
-
-## 📈 Key Performance Indicators (KPIs)
-
-- Lead Time Reduction (%)  
-- Profit Impact Stability  
-- Scenario Confidence Score  
-- Recommendation Coverage  
-
----
-
-## 💻 Streamlit Web Application
-
-The project includes an interactive Streamlit dashboard featuring:
-
-### Factory Optimization Simulator
-- Select product  
-- Compare predicted performance across factories  
-
-### What-If Scenario Analysis
-- Current vs recommended configuration  
-- Lead-time improvement visualization  
-
-### Recommendation Dashboard
-- Ranked factory reassignment suggestions  
-- Expected efficiency gains  
-
-### Risk & Impact Panel
-- Profit impact alerts  
-- High-risk reassignment warnings  
-
-Run locally:
-
+```bash
 streamlit run app.py
+```
 
----
+## Factory optimization limitation
 
-## 🏗 Project Structure
+The current dataset does not contain a `Factory` column, factory capacity, production cost, freight cost, distance or product-to-factory eligibility. For that reason, the dashboard does not claim to optimize factory reallocation or estimate financial savings. It can compare shipping modes only, and even that requires valid lead-time history.
 
-Factory-Reallocation-Shipping-Optimization-Nassau-Candy  
-│  
-├── app.py  
-├── model_training.py  
-├── requirements.txt  
-├── README.md  
-│  
-├── data/  
-│   └── nassau_dataset.csv  
-│  
-├── models/  
-│   ├── lead_time_model.pkl  
-│   ├── random_forest_model.pkl  
-│   ├── gradient_boosting_model.pkl  
-│   ├── label_encoders.pkl  
-│   └── feature_columns.pkl  
+To support genuine factory reallocation, add verified origin-factory assignments, product/factory eligibility, capacity constraints, production and freight costs, distances and service-level requirements.
 
----
+## Data fields
 
-## 🚀 Technologies Used
-
-- Python  
-- Pandas  
-- NumPy  
-- Scikit-learn  
-- Joblib  
-- Streamlit  
-- Plotly  
-
----
-
-## 📌 Business Impact
-
-This system enables Nassau Candy to:
-
-- Reduce shipping inefficiencies  
-- Improve delivery performance  
-- Maintain profit stability  
-- Make data-driven factory reassignment decisions  
-- Transition from static logistics planning to intelligent optimization  
-
-This project shifts the organization from descriptive analytics to predictive and prescriptive decision intelligence.
-
----
-
-## 👤 Author
-
-Divyansh Choudhary
+The dataset currently contains order identifiers/dates, ship dates, ship mode, customer/geographic fields, division, product, sales, units, gross profit and cost.
