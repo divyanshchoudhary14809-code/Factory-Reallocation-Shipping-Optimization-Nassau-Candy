@@ -1,11 +1,17 @@
-import os
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 
-from model_training import FEATURES, prepare_lead_time_data, train_and_evaluate
+from scenario_engine import (
+    REGION_CENTERS,
+    SHIP_MODE_BUFFERS,
+    estimate_factory_options,
+    load_factory_reference,
+)
 
 st.set_page_config(
     page_title="Factory Reallocation & Shipping Optimization",
@@ -13,7 +19,7 @@ st.set_page_config(
     layout="wide",
 )
 st.title("📦 Factory Reallocation & Shipping Optimization")
-st.caption("Nassau Candy Distributor | Shipping performance analytics and scenario planning")
+st.caption("Nassau Candy Distributor | Historical operations + transparent what-if planning")
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_PATH = BASE_DIR / "data" / "nassau_dataset.csv"
@@ -24,234 +30,341 @@ if not DATA_PATH.exists():
 
 try:
     data = pd.read_csv(DATA_PATH)
+    product_factory, factory_locations = load_factory_reference()
 except Exception as exc:
-    st.error(f"Could not read the dataset: {type(exc).__name__}: {exc}")
+    st.error(f"Could not load project data: {type(exc).__name__}: {exc}")
     st.stop()
 
-required_columns = [
+required = [
     "Order ID", "Order Date", "Ship Date", "Ship Mode", "Region",
-    "Division", "Sales", "Units", "Gross Profit", "Cost",
+    "Division", "Product Name", "State/Province", "Sales", "Units",
+    "Gross Profit", "Cost",
 ]
-missing_columns = [column for column in required_columns if column not in data.columns]
-if missing_columns:
-    st.error("Dataset is missing required columns: " + ", ".join(missing_columns))
+missing = [column for column in required if column not in data.columns]
+if missing:
+    st.error("Dataset is missing required columns: " + ", ".join(missing))
     st.stop()
 
-# Source-date parsing is explicit (day-month-year); never silently repair dates.
-data["_order_date"] = pd.to_datetime(
-    data["Order Date"].astype(str).str.strip(),
-    format="%d-%m-%Y",
-    errors="coerce",
+# Parse the source's day-first dates, but do not rewrite the suspicious date values.
+data["Order Date Parsed"] = pd.to_datetime(
+    data["Order Date"].astype(str).str.strip(), format="%d-%m-%Y", errors="coerce"
 )
-data["_ship_date"] = pd.to_datetime(
-    data["Ship Date"].astype(str).str.strip(),
-    format="%d-%m-%Y",
-    errors="coerce",
+data["Ship Date Parsed"] = pd.to_datetime(
+    data["Ship Date"].astype(str).str.strip(), format="%d-%m-%Y", errors="coerce"
 )
-data["Observed Lead Time"] = (data["_ship_date"] - data["_order_date"]).dt.days
+data["Recorded Date Gap (days)"] = (
+    data["Ship Date Parsed"] - data["Order Date Parsed"]
+).dt.days
 
-st.sidebar.header("Simulation & data-quality controls")
-max_lead_days = st.sidebar.slider(
-    "Maximum plausible lead time (days)",
-    min_value=30,
-    max_value=365,
-    value=90,
-    step=15,
-    help=(
-        "A transparent screening threshold, not a contractual delivery SLA. "
-        "Adjust it only to match documented business expectations."
-    ),
-)
+# Factory is derived using the documented working product-to-factory reference map.
+data["Factory"] = data["Product Name"].astype(str).str.strip().map(product_factory)
+mapping_coverage = float(data["Factory"].notna().mean() * 100)
+unmapped_products = sorted(data.loc[data["Factory"].isna(), "Product Name"].dropna().unique())
 
-valid_rows, quality = prepare_lead_time_data(data, max_lead_days=max_lead_days)
+for column in ["Sales", "Units", "Gross Profit", "Cost"]:
+    data[column] = pd.to_numeric(data[column], errors="coerce").fillna(0)
 
-# Top-level operational KPIs remain useful even when date data is invalid.
-orders_count = data["Order ID"].nunique()
-total_sales = pd.to_numeric(data["Sales"], errors="coerce").fillna(0).sum()
-total_profit = pd.to_numeric(data["Gross Profit"], errors="coerce").fillna(0).sum()
-total_units = pd.to_numeric(data["Units"], errors="coerce").fillna(0).sum()
+# Aesthetics
+CHART_TEMPLATE = "plotly_dark"
 
-k1, k2, k3, k4 = st.columns(4)
-k1.metric("Orders", f"{orders_count:,.0f}")
-k2.metric("Sales", f"${total_sales:,.0f}")
-k3.metric("Gross profit", f"${total_profit:,.0f}")
-k4.metric("Units sold", f"{total_units:,.0f}")
+st.sidebar.header("Dashboard filters")
+regions = sorted(data["Region"].dropna().unique())
+divisions = sorted(data["Division"].dropna().unique())
+ship_modes = sorted(data["Ship Mode"].dropna().unique())
+selected_regions = st.sidebar.multiselect("Region", regions, default=regions)
+selected_divisions = st.sidebar.multiselect("Division", divisions, default=divisions)
+selected_modes = st.sidebar.multiselect("Ship mode", ship_modes, default=ship_modes)
 
-st.divider()
-st.header("📊 Operations & Trend Analysis")
+filtered = data[
+    data["Region"].isin(selected_regions)
+    & data["Division"].isin(selected_divisions)
+    & data["Ship Mode"].isin(selected_modes)
+].copy()
 
-trend_data = data.dropna(subset=["_order_date"]).copy()
-trend_data["Sales"] = pd.to_numeric(trend_data["Sales"], errors="coerce").fillna(0)
-trend_data["Gross Profit"] = pd.to_numeric(trend_data["Gross Profit"], errors="coerce").fillna(0)
+if filtered.empty:
+    st.warning("No records match the selected filters. Adjust the filters in the sidebar.")
+    st.stop()
 
-if not trend_data.empty:
+# Executive KPIs
+order_count = filtered["Order ID"].nunique()
+sales_total = filtered["Sales"].sum()
+profit_total = filtered["Gross Profit"].sum()
+profit_margin = (profit_total / sales_total * 100) if sales_total else 0.0
+factory_count = filtered["Factory"].nunique()
+
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Orders", f"{order_count:,.0f}")
+c2.metric("Sales", f"${sales_total:,.0f}")
+c3.metric("Gross profit", f"${profit_total:,.0f}")
+c4.metric("Gross margin", f"{profit_margin:.1f}%")
+
+tabs = st.tabs(["Executive overview", "Factory analysis", "Scenario simulator", "Data quality"])
+
+with tabs[0]:
+    st.subheader("Monthly order and sales trends")
+    monthly_source = filtered.dropna(subset=["Order Date Parsed"]).copy()
     monthly = (
-        trend_data.set_index("_order_date")
+        monthly_source.set_index("Order Date Parsed")
         .resample("MS")
         .agg(
             Orders=("Order ID", "nunique"),
             Sales=("Sales", "sum"),
             Gross_Profit=("Gross Profit", "sum"),
         )
+        .reset_index()
+        .rename(columns={"Order Date Parsed": "Month"})
     )
     left, right = st.columns(2)
     with left:
-        st.subheader("Monthly order trend")
-        st.line_chart(monthly[["Orders"]], use_container_width=True)
+        fig = px.line(monthly, x="Month", y="Orders", markers=True, title="Monthly orders", template=CHART_TEMPLATE)
+        st.plotly_chart(fig, use_container_width=True)
     with right:
-        st.subheader("Monthly sales trend")
-        st.line_chart(monthly[["Sales"]], use_container_width=True)
+        fig = px.line(monthly, x="Month", y="Sales", markers=True, title="Monthly sales", template=CHART_TEMPLATE)
+        st.plotly_chart(fig, use_container_width=True)
 
-region_summary = (
-    data.assign(
-        Sales=pd.to_numeric(data["Sales"], errors="coerce").fillna(0),
-        Gross_Profit=pd.to_numeric(data["Gross Profit"], errors="coerce").fillna(0),
-        Units=pd.to_numeric(data["Units"], errors="coerce").fillna(0),
+    left, right = st.columns(2)
+    region_summary = (
+        filtered.groupby("Region", as_index=False)
+        .agg(Sales=("Sales", "sum"), Gross_Profit=("Gross Profit", "sum"), Orders=("Order ID", "nunique"))
+        .sort_values("Sales", ascending=False)
     )
-    .groupby("Region", dropna=False)
-    .agg(Orders=("Order ID", "nunique"), Sales=("Sales", "sum"), Gross_Profit=("Gross_Profit", "sum"))
-    .sort_values("Sales", ascending=False)
-)
-division_summary = (
-    data.assign(
-        Sales=pd.to_numeric(data["Sales"], errors="coerce").fillna(0),
-        Gross_Profit=pd.to_numeric(data["Gross Profit"], errors="coerce").fillna(0),
+    division_summary = (
+        filtered.groupby("Division", as_index=False)
+        .agg(Sales=("Sales", "sum"), Gross_Profit=("Gross Profit", "sum"))
+        .sort_values("Gross_Profit", ascending=False)
     )
-    .groupby("Division", dropna=False)
-    .agg(Sales=("Sales", "sum"), Gross_Profit=("Gross_Profit", "sum"))
-    .sort_values("Gross_Profit", ascending=False)
-)
+    with left:
+        fig = px.bar(region_summary, x="Region", y="Sales", title="Sales by region", template=CHART_TEMPLATE)
+        st.plotly_chart(fig, use_container_width=True)
+    with right:
+        fig = px.bar(division_summary, x="Division", y="Gross_Profit", title="Gross profit by division", template=CHART_TEMPLATE)
+        st.plotly_chart(fig, use_container_width=True)
 
-left, right = st.columns(2)
-with left:
-    st.subheader("Sales by region")
-    st.bar_chart(region_summary[["Sales"]], use_container_width=True)
-with right:
-    st.subheader("Gross profit by division")
-    st.bar_chart(division_summary[["Gross_Profit"]], use_container_width=True)
+    st.subheader("Business insights")
+    if not region_summary.empty and not division_summary.empty:
+        best_region = region_summary.iloc[0]
+        best_division = division_summary.iloc[0]
+        i1, i2 = st.columns(2)
+        i1.info(
+            f"**Sales leader:** {best_region['Region']} generated ${best_region['Sales']:,.0f} "
+            f"across {int(best_region['Orders']):,} orders in the filtered data."
+        )
+        i2.info(
+            f"**Profit leader:** {best_division['Division']} generated "
+            f"${best_division['Gross_Profit']:,.0f} gross profit."
+        )
+    st.caption("These are descriptive results from recorded transactions; they do not establish that factory changes caused the differences.")
 
-st.subheader("💡 Business insights")
-i1, i2, i3 = st.columns(3)
-if not region_summary.empty:
-    top_region = region_summary["Sales"].idxmax()
-    low_region = region_summary["Sales"].idxmin()
-    i1.metric("Top sales region", str(top_region), f"${region_summary.loc[top_region, 'Sales']:,.0f}")
-    i2.metric("Lowest sales region", str(low_region), f"${region_summary.loc[low_region, 'Sales']:,.0f}")
-if not division_summary.empty:
-    top_division = division_summary["Gross_Profit"].idxmax()
-    i3.metric("Top profit division", str(top_division), f"${division_summary.loc[top_division, 'Gross_Profit']:,.0f}")
-
-if not region_summary.empty and not division_summary.empty:
-    st.markdown(
-        f"- **Regional focus:** {top_region} is the largest sales region in this dataset. "
-        f"Review its service levels and cost-to-serve before expanding capacity.\n"
-        f"- **Profit mix:** {top_division} contributes the highest recorded gross profit. "
-        "Prioritize preserving its margin when considering network changes.\n"
-        "- These are descriptive sales/profit observations; they do not prove that moving a factory or changing a ship mode will cause an improvement."
-    )
-
-st.divider()
-st.header("🚚 Lead-time data quality & model validation")
-
-q1, q2, q3, q4 = st.columns(4)
-q1.metric("Rows in source", f"{quality['total_rows']:,}")
-q2.metric("Rows passing filter", f"{quality['valid_rows']:,}")
-q3.metric("Rows above threshold", f"{quality['over_threshold_rows']:,}")
-q4.metric("Invalid date rows", f"{quality['invalid_date_rows']:,}")
-
-if quality["observed_min_days"] is not None:
-    st.write(
-        f"Observed calculated lead-time range: **{quality['observed_min_days']:.0f}–"
-        f"{quality['observed_max_days']:.0f} days** "
-        f"(median **{quality['observed_median_days']:.0f} days**)."
-    )
-
-if quality["valid_rows"] < 10:
-    st.error(
-        f"Lead-time forecasts are disabled: only {quality['valid_rows']} records pass "
-        f"the {max_lead_days}-day data-quality filter. The source dates produce lead times "
-        "that are too large to treat as normal shipping durations."
-    )
-    st.warning(
-        "The current CSV has order dates in 2024–2025 and ship dates in 2026–2030. "
-        "Correct the source Order Date / Ship Date values using the original shipment records, "
-        "then redeploy. The app deliberately does not guess or shift dates."
-    )
-else:
-    with st.spinner("Training and validating the lead-time model on verified rows..."):
-        try:
-            @st.cache_resource(show_spinner=False)
-            def cached_model(frame):
-                return train_and_evaluate(frame)
-
-            model, metrics, importances = cached_model(valid_rows)
-            st.caption(
-                f"Validation: {metrics['validation_method']} | "
-                f"{metrics['n_valid_rows']:,} valid shipment rows"
-            )
-            c1, c2, c3 = st.columns(3)
-            c1.metric("Cross-validated R²", f"{metrics['random_forest']['r2']:.3f}")
-            c2.metric("MAE", f"{metrics['random_forest']['mae']:.2f} days")
-            c3.metric("RMSE", f"{metrics['random_forest']['rmse']:.2f} days")
-
-            baseline_col, model_col = st.columns(2)
-            baseline_col.metric("Baseline MAE", f"{metrics['baseline']['mae']:.2f} days")
-            model_col.metric("Random Forest MAE", f"{metrics['random_forest']['mae']:.2f} days")
-
-            if metrics["random_forest"]["r2"] < 0:
-                st.warning("Cross-validated R² is below zero. This model is not yet reliable for operational commitments.")
-            if not metrics["rf_beats_baseline"]:
-                st.warning("The Random Forest does not outperform a median-only baseline on MAE. Treat its forecasts as exploratory.")
-            else:
-                st.success("The Random Forest improves on the median-only baseline in cross-validated MAE.")
-
-            st.subheader("Most influential model features")
-            st.bar_chart(importances.set_index("Feature")[["Importance"]], use_container_width=True)
-
-            st.subheader("What-if shipping-mode comparison")
-            current_mode = st.sidebar.selectbox("Current ship mode", sorted(valid_rows["Ship Mode"].astype(str).unique()))
-            chosen_region = st.sidebar.selectbox("Destination region", sorted(valid_rows["Region"].astype(str).unique()))
-            chosen_division = st.sidebar.selectbox("Product division", sorted(valid_rows["Division"].astype(str).unique()))
-            options = sorted(valid_rows["Ship Mode"].astype(str).unique())
-            scenarios = pd.DataFrame(
-                [[mode, chosen_region, chosen_division] for mode in options],
-                columns=FEATURES,
-            )
-            scenarios["Predicted Lead Time (days)"] = model.predict(scenarios)
-            scenarios = scenarios.sort_values("Predicted Lead Time (days)")
-            st.bar_chart(
-                scenarios.set_index("Ship Mode")[["Predicted Lead Time (days)"]],
-                use_container_width=True,
-            )
-            st.dataframe(scenarios, use_container_width=True, hide_index=True)
-
-            best = scenarios.iloc[0]
-            current = scenarios.loc[scenarios["Ship Mode"] == current_mode, "Predicted Lead Time (days)"].iloc[0]
-            improvement = current - float(best["Predicted Lead Time (days)"])
-            if improvement > 0.25:
-                st.success(
-                    f"Lead-time-only suggestion: compare **{best['Ship Mode']}** with the current "
-                    f"**{current_mode}** option; the model estimates about {improvement:.1f} fewer days."
-                )
-            else:
-                st.info("The model does not indicate a material lead-time improvement from changing ship mode for this scenario.")
-            st.caption(
-                "This comparison holds region and division fixed. It does not include freight cost, "
-                "capacity, service constraints or customer-specific requirements."
-            )
-        except Exception as exc:
-            st.error(f"Model validation/training failed: {type(exc).__name__}: {exc}")
-
-st.divider()
-st.header("🏭 Factory reallocation data requirements")
-if "Factory" not in data.columns:
+with tabs[1]:
+    st.subheader("Factory performance from product mapping")
     st.info(
-        "The current CSV does not contain a Factory field. This version can analyze sales/profit "
-        "and compare shipping modes when valid lead-time data is supplied, but it cannot make "
-        "defensible factory-reallocation recommendations yet."
+        "Factory assignments are derived from a published project reference mapping, not a factory column in the raw CSV. "
+        "Treat them as working assumptions and verify them with the business before operational use."
     )
+    factory_summary = (
+        filtered.dropna(subset=["Factory"])
+        .groupby("Factory", as_index=False)
+        .agg(
+            Orders=("Order ID", "nunique"),
+            Sales=("Sales", "sum"),
+            Gross_Profit=("Gross Profit", "sum"),
+            Units=("Units", "sum"),
+            Products=("Product Name", "nunique"),
+        )
+        .sort_values("Gross_Profit", ascending=False)
+    )
+    l, r = st.columns(2)
+    with l:
+        fig = px.bar(factory_summary, x="Factory", y="Sales", title="Sales by assigned factory", template=CHART_TEMPLATE)
+        fig.update_layout(xaxis_tickangle=-25)
+        st.plotly_chart(fig, use_container_width=True)
+    with r:
+        fig = px.bar(factory_summary, x="Factory", y="Gross_Profit", title="Gross profit by assigned factory", template=CHART_TEMPLATE)
+        fig.update_layout(xaxis_tickangle=-25)
+        st.plotly_chart(fig, use_container_width=True)
+
+    route_matrix = (
+        filtered.dropna(subset=["Factory"])
+        .pivot_table(index="Factory", columns="Region", values="Order ID", aggfunc="nunique", fill_value=0)
+    )
+    st.subheader("Factory-to-region shipment mix")
+    fig = px.imshow(
+        route_matrix,
+        text_auto=True,
+        aspect="auto",
+        title="Order volume by assigned factory and customer region",
+        labels={"x": "Region", "y": "Assigned factory", "color": "Orders"},
+        template=CHART_TEMPLATE,
+    )
+    st.plotly_chart(fig, use_container_width=True)
+    st.dataframe(factory_summary, use_container_width=True, hide_index=True)
+
+    if unmapped_products:
+        st.warning("Products without a factory reference: " + ", ".join(unmapped_products))
+    else:
+        st.success(f"Factory mapping covers {mapping_coverage:.1f}% of dataset rows ({len(data):,} rows).")
+
+with tabs[2]:
+    st.subheader("Geography-based factory scenario")
+    st.caption(
+        "This is an assumption-based planning simulator, not an ML prediction. "
+        "It ranks factory locations by approximate distance to a representative region centre."
+    )
+    p1, p2, p3 = st.columns(3)
+    with p1:
+        product_options = sorted(product_factory.keys())
+        selected_product = st.selectbox("Product", product_options)
+    with p2:
+        destination_region = st.selectbox("Customer region", regions)
+    with p3:
+        selected_mode = st.selectbox("Shipping mode", ship_modes)
+
+    current_factory = product_factory.get(selected_product)
+    buffer_days = SHIP_MODE_BUFFERS.get(selected_mode, 1.0)
+    st.write(f"**Current mapped factory:** {current_factory}")
+    st.caption(
+        f"Illustrative mode handling allowance for {selected_mode}: {buffer_days:.2f} days. "
+        "This is an editable planning assumption, not a carrier promise."
+    )
+
+    s1, s2 = st.columns(2)
+    with s1:
+        daily_miles = st.slider("Planning road miles per day", 200, 700, 500, 25)
+    with s2:
+        road_factor = st.slider("Road-distance multiplier", 1.00, 1.60, 1.25, 0.05)
+
+    scenario = estimate_factory_options(
+        destination_region=destination_region,
+        ship_mode=selected_mode,
+        locations=factory_locations,
+        average_miles_per_day=daily_miles,
+        road_distance_factor=road_factor,
+    )
+    scenario["Current assignment"] = scenario["Factory"].eq(current_factory)
+    current_row = scenario.loc[scenario["Factory"] == current_factory]
+    best_row = scenario.iloc[0]
+    current_days = float(current_row.iloc[0]["Estimated Transit Days"]) if not current_row.empty else np.nan
+    best_days = float(best_row["Estimated Transit Days"])
+    days_saved = current_days - best_days if np.isfinite(current_days) else np.nan
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Current assignment estimate", f"{current_days:.1f} days" if np.isfinite(current_days) else "Unavailable")
+    m2.metric("Fastest location in scenario", str(best_row["Factory"]))
+    m3.metric("Estimated difference", f"{days_saved:.1f} days" if np.isfinite(days_saved) else "Unavailable")
+
+    if best_row["Factory"] != current_factory and np.isfinite(days_saved) and days_saved > 0.1:
+        st.success(
+            f"**Geographic candidate for review:** {best_row['Factory']} is estimated at "
+            f"{days_saved:.1f} fewer transit days than the current mapped factory under these assumptions."
+        )
+    else:
+        st.info("The current mapped factory is already the fastest location under the selected scenario assumptions.")
+
+    st.subheader("Candidate factory comparison")
+    show_columns = [
+        "Rank", "Factory", "Straight-Line Miles", "Planning Road Miles",
+        "Estimated Transit Days", "Current assignment",
+    ]
+    st.dataframe(
+        scenario[show_columns].style.format({
+            "Straight-Line Miles": "{:,.0f}",
+            "Planning Road Miles": "{:,.0f}",
+            "Estimated Transit Days": "{:.1f}",
+        }),
+        use_container_width=True,
+        hide_index=True,
+    )
+    fig = px.bar(
+        scenario.sort_values("Estimated Transit Days", ascending=True),
+        x="Factory",
+        y="Estimated Transit Days",
+        color="Current assignment",
+        title="Estimated transit days by candidate factory",
+        template=CHART_TEMPLATE,
+    )
+    fig.update_layout(xaxis_tickangle=-25)
+    st.plotly_chart(fig, use_container_width=True)
+
+    destination = REGION_CENTERS[destination_region]
+    fig = go.Figure()
+    for _, row in scenario.iterrows():
+        fig.add_trace(go.Scattergeo(
+            lon=[row["Longitude"], destination["lon"]],
+            lat=[row["Latitude"], destination["lat"]],
+            mode="lines",
+            line={"width": 1.5, "dash": "dot"},
+            name=f"{row['Factory']} route",
+            opacity=0.45,
+        ))
+    fig.add_trace(go.Scattergeo(
+        lon=scenario["Longitude"],
+        lat=scenario["Latitude"],
+        text=scenario["Factory"],
+        mode="markers+text",
+        textposition="top center",
+        marker={"size": 9},
+        name="Factory locations",
+    ))
+    fig.add_trace(go.Scattergeo(
+        lon=[destination["lon"]],
+        lat=[destination["lat"]],
+        text=[destination["label"]],
+        mode="markers+text",
+        textposition="bottom right",
+        marker={"size": 13, "symbol": "star"},
+        name="Approximate region centre",
+    ))
+    fig.update_layout(
+        title="Factory locations and approximate region destination",
+        template=CHART_TEMPLATE,
+        geo={"scope": "usa", "showland": True, "landcolor": "rgb(35, 45, 58)", "subunitcolor": "rgb(90, 100, 115)"},
+        height=520,
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+    st.warning(
+        "This shortlist only compares approximate geography. It does not model factory capacity, "
+        "product eligibility, production cost, freight tariffs, inventory, road traffic or service-level constraints. "
+        "Do not transfer production based on this score alone."
+    )
+
+with tabs[3]:
+    st.subheader("Historical lead-time data quality")
+    date_rows = data.dropna(subset=["Order Date Parsed", "Ship Date Parsed", "Recorded Date Gap (days)"])
+    if not date_rows.empty:
+        gap = date_rows["Recorded Date Gap (days)"]
+        q1, q2, q3, q4 = st.columns(4)
+        q1.metric("Source rows", f"{len(data):,}")
+        q2.metric("Rows with parseable dates", f"{len(date_rows):,}")
+        q3.metric("Median recorded date gap", f"{gap.median():,.0f} days")
+        q4.metric("Recorded gap range", f"{gap.min():,.0f}–{gap.max():,.0f} days")
+        st.error(
+            "The recorded date gap is not a plausible shipment lead-time target: the source places "
+            f"orders between {date_rows['Order Date Parsed'].min():%Y-%m-%d} and "
+            f"{date_rows['Order Date Parsed'].max():%Y-%m-%d}, while ship dates range from "
+            f"{date_rows['Ship Date Parsed'].min():%Y-%m-%d} to "
+            f"{date_rows['Ship Date Parsed'].max():%Y-%m-%d}."
+        )
+        st.bar_chart(gap.value_counts(bins=20).sort_index())
+        st.warning(
+            "Historical ML lead-time training remains disabled. The app does not shift dates, "
+            "clip lead times, or train on fabricated labels. Replace the date columns with verified "
+            "shipment dates to enable a defensible predictive model."
+        )
+    else:
+        st.error("No valid order/ship date pairs could be parsed. Check the source date format.")
+
+    st.subheader("Factory mapping coverage")
+    st.metric("Rows mapped to a working factory reference", f"{int(data['Factory'].notna().sum()):,} / {len(data):,}")
+    st.caption(
+        "The raw CSV has no Factory column. The dashboard derives it from Product Name using "
+        "data/product_factory_mapping.csv. The mapping and coordinates are public-example assumptions, "
+        "not verified company master data."
+    )
+
+st.divider()
 st.caption(
-    "To optimize factory assignments, add verified origin factory, product-to-factory eligibility, "
-    "factory capacity, production cost, freight cost, distance and service-level constraints. "
-    "Without these fields the app will not fabricate factory moves or cost savings."
+    "Source data: data/nassau_dataset.csv. Factory mapping and coordinates are included as working "
+    "reference assumptions. Verify all assignments, coordinates, distance factors and handling allowances "
+    "before using this demonstration for operational decisions."
 )
