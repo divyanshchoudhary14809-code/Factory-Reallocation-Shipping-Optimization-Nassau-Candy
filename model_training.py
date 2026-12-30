@@ -114,7 +114,10 @@ def train_and_evaluate(valid_rows: pd.DataFrame):
 
     # Keep line items from the same order in the same fold to reduce leakage.
     if "Order ID" in valid_rows.columns:
-        groups = valid_rows["Order ID"].fillna(valid_rows.index.astype(str)).astype(str)
+        groups = valid_rows["Order ID"].copy()
+        missing_groups = groups.isna()
+        groups.loc[missing_groups] = valid_rows.index[missing_groups].astype(str)
+        groups = groups.astype(str)
         n_groups = int(groups.nunique())
         if n_groups >= 5:
             cv = GroupKFold(n_splits=5)
