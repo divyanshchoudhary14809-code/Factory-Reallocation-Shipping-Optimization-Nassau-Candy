@@ -1,53 +1,57 @@
 # Factory Reallocation & Shipping Optimization — Nassau Candy
 
-## Project overview
+## What this dashboard does
 
-This Streamlit application provides exploratory operational analytics for the Nassau Candy sample dataset, a lead-time data-quality check, a cross-validated shipping lead-time model when the source dates are valid, and what-if comparisons across available shipping modes.
+This Streamlit project combines historical sales/profit analysis with an assumption-led factory/location scenario simulator:
 
-## Important data-quality finding
+- Monthly order and sales trends.
+- Sales by region and gross profit by product division.
+- Factory performance and factory-to-region shipment mix using a derived product-to-factory reference mapping.
+- A what-if comparison of candidate factory locations for a selected product, customer region and shipping mode.
+- Transparent distance and transit-time assumptions.
+- Historical lead-time data-quality diagnostics.
 
-The current `data/nassau_dataset.csv` contains 10,194 rows. Parsing the source dates as `DD-MM-YYYY` produces lead times between **904 and 1,642 days** because the order dates are in 2024–2025 while the ship dates are in 2026–2030.
+## Important: source date limitation
 
-Those values are not credible as ordinary shipment lead times. The application therefore does not load the older pickle files, train on these values, clip them, shift dates or make up replacements. It displays the data-quality issue and keeps the sales/profit analytics available. Lead-time forecasting is enabled only when at least 10 rows pass the configurable screening threshold (default: 90 days).
+The source file contains 10,194 rows. The recorded order dates are in 2024–2025, while recorded ship dates are in 2026–2030. The calculated date gaps are 904–1,642 days. This is a source-data artifact also noted in other public analyses of this same Nassau Candy dataset; it is not corrected by changing the date parser.
 
-**Correct the dates from the original shipment records before using lead-time predictions.** The 90-day filter is a transparent screening default, not a contractual service-level standard.
+The app therefore does **not** train a historical lead-time ML model on those values, shift dates, clip them or invent replacement targets. The Data Quality tab shows the problem. Replace the date columns with verified shipment dates before enabling supervised lead-time prediction.
 
-## Dashboard features
+## Factory mapping and scenario assumptions
 
-- Operational KPIs: order count, sales, gross profit and units.
-- Monthly order-volume and sales trends.
-- Sales by region and gross profit by division.
-- Lead-time data-quality diagnostics.
-- 5-fold cross-validation (grouped by Order ID where possible) with R², MAE and RMSE.
-- Comparison against a median-only baseline.
-- Feature-importance visualization.
-- What-if shipping-mode comparisons for a selected region and product division, when enough valid lead-time rows exist.
+The raw CSV does not include a Factory field. The dashboard derives a working assignment from Product Name using `data/product_factory_mapping.csv`. Factory names and approximate coordinates are based on a publicly shared project example:
 
-## Modeling approach
+- Reference project: https://github.com/MattaNikhil/Nassau-Candy-Shipping-Analysis
+- Reference app code: https://github.com/MattaNikhil/Nassau-Candy-Shipping-Analysis/blob/main/app.py
 
-The model uses `Ship Mode`, `Region` and `Division` as predictors. Categorical values are one-hot encoded so arbitrary integer label codes are not treated as ordered quantities. A Random Forest is used; feature scaling is not required for tree-based models.
+These assignments and coordinates are **not verified official Nassau Candy master data**. Confirm them with the business before using them operationally.
 
-The app trains and caches the model from the current validated CSV data. It does not depend on the legacy `lead_time_model.pkl`, `label_encoders.pkl` or `feature_columns.pkl` files, avoiding misleading "model files not found" errors when a pickle is incompatible with the deployed library version.
+The scenario simulator estimates approximate transit days from:
+- Straight-line distance between a factory coordinate and a representative region centre.
+- A user-adjustable road-distance multiplier.
+- A user-adjustable average road miles per day.
+- An illustrative handling allowance for each ship mode.
 
-Run training manually after correcting the CSV:
+This is a planning proxy, **not an ML prediction, carrier SLA, road-route ETA or cost optimizer**. It does not include factory capacity, product eligibility, production cost, freight cost, inventory or traffic. A suggested alternate factory is only a geographic candidate for review.
+
+## Run locally
 
 ```bash
 pip install -r requirements.txt
-python model_training.py
-```
-
-Run the dashboard:
-
-```bash
 streamlit run app.py
 ```
 
-## Factory optimization limitation
+The historical model-training script remains guarded by date validation. It will stop rather than save a misleading model until verified lead-time values are available.
 
-The current dataset does not contain a `Factory` column, factory capacity, production cost, freight cost, distance or product-to-factory eligibility. For that reason, the dashboard does not claim to optimize factory reallocation or estimate financial savings. It can compare shipping modes only, and even that requires valid lead-time history.
+## Repository structure
 
-To support genuine factory reallocation, add verified origin-factory assignments, product/factory eligibility, capacity constraints, production and freight costs, distances and service-level requirements.
-
-## Data fields
-
-The dataset currently contains order identifiers/dates, ship dates, ship mode, customer/geographic fields, division, product, sales, units, gross profit and cost.
+```
+app.py
+model_training.py
+scenario_engine.py
+requirements.txt
+data/
+  nassau_dataset.csv
+  product_factory_mapping.csv
+  factory_locations.csv
+```
